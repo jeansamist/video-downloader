@@ -15,7 +15,8 @@ import { useController, useFormContext, useFormState } from 'react-hook-form';
 interface ProbeFormProps {
     /** A link handed over by the header's quick field; read right away. */
     initialUrl?: string | null;
-    onStart: () => void;
+    /** Called with the token the server reports this probe's progress under. */
+    onStart: (progress: string) => void;
     onResult: (probe: ProbeResult) => void;
     onFail: () => void;
 }
@@ -26,9 +27,10 @@ const ProbeForm = ({ initialUrl, onStart, onResult, onFail }: ProbeFormProps) =>
         schema: probeSchema,
         defaultValues: { url: initialUrl ?? '' },
         onSubmit: async (values) => {
-            onStart();
+            const progress = randomUuid();
+            onStart(progress);
             try {
-                onResult(await postJson<ProbeResult>('/probes', values));
+                onResult(await postJson<ProbeResult>('/probes', { ...values, progress }));
             } catch (error) {
                 onFail();
                 throw error;
@@ -60,6 +62,15 @@ const ProbeForm = ({ initialUrl, onStart, onResult, onFail }: ProbeFormProps) =>
             <LinkField onPaste={paste} />
         </Form>
     );
+};
+
+/** A random v4 UUID; `crypto.randomUUID` is missing on plain-HTTP origins such as a LAN address. */
+const randomUuid = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 };
 
 /** The big link field, with paste and go buttons inside it. */

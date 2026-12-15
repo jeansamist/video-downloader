@@ -10,7 +10,7 @@ use crate::jobs::{MakePreviews, ProcessDownload};
 use crate::models::{Download, DownloadStatus};
 use crate::services::extractor::{self, ExtractorFailed, MediaFormat};
 use crate::services::previews;
-use crate::support::probe_cache;
+use crate::support::{probe_cache, probe_progress};
 
 /// What a client needs to choose a format. Stream URLs and request headers stay on the server.
 #[derive(Serialize)]
@@ -44,9 +44,25 @@ pub struct FormatOption {
 }
 
 /// Reads a page and remembers what it found for a couple of hours, so the owner can pick a format.
-pub async fn probe(owner: &str, url: &str) -> laravel::Result<ProbeResult> {
+/// With a progress token, each stage the extractor reports can be polled while the owner waits.
+pub async fn probe(owner: &str, url: &str, progress: Option<&str>) -> laravel::Result<ProbeResult> {
     let url = url.trim().to_owned();
-    let probe = match extractor::probe(&url).await {
+    let outcome = extractor::probe(&url, |stage| {
+        let (token, owner) = (progress.map(str::to_owned), owner.to_owned());
+        async move {
+            if let Some(token) = token
+                && let Err(error) = probe_progress::record(&token, &owner, &stage).await
+            {
+                tracing::debug!(%error, "could not record probe progress");
+            }
+        }
+    })
+    .await;
+    if let Some(token) = progress {
+        let _ = probe_progress::forget(token).await;
+    }
+
+    let probe = match outcome {
         Ok(probe) => probe,
         Err(error) => match error.downcast_ref::<ExtractorFailed>() {
             Some(failure) => invalid!(url => failure.0.clone()),
@@ -188,24 +204,28 @@ pub fn file(download: Download) -> laravel::Result<File> {
     Ok(File::download(path).name(name))
 }
 
-/// The poster made from the video itself, for when the site's thumbnail won't load. Made on first request.
+/// The poster made from the video itself. The previews job makes it, never the request.
 pub async fn poster(download: Download) -> laravel::Result<File> {
-    laravel::abort_unless(download.status == DownloadStatus::Completed, 404)?;
-
     let path = previews::poster_path(&download);
-    if !path.exists() {
-        previews::make_poster(&download).await.ok().or_abort(404)?;
-    }
-    Ok(File::new(path))
+    finished_preview(download, path).await
 }
 
-/// The short silent overview played on hover. Downloads finished before previews existed get one queued.
+/// The short silent overview played on hover.
 pub async fn preview(download: Download) -> laravel::Result<File> {
+    let path = previews::preview_path(&download);
+    finished_preview(download, path).await
+}
+
+/// Serves a file the previews job made. Downloads finished before previews existed get the job
+/// queued on first request, and a 404 until it's done.
+async fn finished_preview(download: Download, path: std::path::PathBuf) -> laravel::Result<File> {
     laravel::abort_unless(download.status == DownloadStatus::Completed, 404)?;
 
-    let path = previews::preview_path(&download);
     if !path.exists() {
-        if !previews::attempted_path(&download).exists() {
+        let marker = previews::attempted_path(&download);
+        if !marker.exists() {
+            // The marker goes down now, so the poster and preview requests queue one job between them...
+            let _ = tokio::fs::write(&marker, b"").await;
             MakePreviews { download }.dispatch().await?;
         }
         return Err(laravel::abort(404));

@@ -9,7 +9,7 @@ pub struct MakePreviews {
     pub download: Download,
 }
 
-#[job(name = "downloads.previews", timeout = 20.minutes(), tries = 1)]
+#[job(name = "downloads.previews", queue = "previews", timeout = 20.minutes(), tries = 1)]
 impl MakePreviews {
     async fn handle(self) -> laravel::Result<()> {
         let download = self.download;

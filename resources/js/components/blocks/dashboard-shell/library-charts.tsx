@@ -1,23 +1,13 @@
-import { isActive } from '@/components/download-row';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
-import type { Download } from '@/types/downloads';
+import { memo, useMemo } from 'react';
 import { Bar, BarChart, CartesianGrid, Cell, Label, Pie, PieChart, XAxis, YAxis } from 'recharts';
 
 const MAX_SITES = 6;
 
 /** Downloads per site (the extractor yt-dlp or the page reader reported). Overflow folds into "Other". */
-const SitesChart = ({ downloads }: { downloads: Download[] }) => {
-    const counts = new Map<string, number>();
-    downloads.forEach((download) => {
-        const site = download.extractor ?? 'Unknown';
-        counts.set(site, (counts.get(site) ?? 0) + 1);
-    });
-
-    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-    const data = sorted.slice(0, MAX_SITES).map(([site, count]) => ({ site, count }));
-    const rest = sorted.slice(MAX_SITES).reduce((sum, [, count]) => sum + count, 0);
-    if (rest) data.push({ site: 'Other', count: rest });
+const SitesChart = memo(({ sites }: { sites: (string | null)[] }) => {
+    const data = useMemo(() => siteCounts(sites), [sites]);
 
     const config = { count: { label: 'Downloads', color: 'var(--chart-4)' } } satisfies ChartConfig;
 
@@ -47,6 +37,20 @@ const SitesChart = ({ downloads }: { downloads: Download[] }) => {
             </CardContent>
         </Card>
     );
+});
+
+const siteCounts = (sites: (string | null)[]) => {
+    const counts = new Map<string, number>();
+    sites.forEach((extractor) => {
+        const site = extractor ?? 'Unknown';
+        counts.set(site, (counts.get(site) ?? 0) + 1);
+    });
+
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const data = sorted.slice(0, MAX_SITES).map(([site, count]) => ({ site, count }));
+    const rest = sorted.slice(MAX_SITES).reduce((sum, [, count]) => sum + count, 0);
+    if (rest) data.push({ site: 'Other', count: rest });
+    return data;
 };
 
 const STATUS_CONFIG = {
@@ -57,16 +61,19 @@ const STATUS_CONFIG = {
 
 type StatusKey = keyof typeof STATUS_CONFIG;
 
+type StatusTotals = Record<StatusKey, number>;
+
 /** Ready, in progress and failed, as a donut with the total in the middle. */
-const StatusChart = ({ downloads }: { downloads: Download[] }) => {
-    const totals: Record<StatusKey, number> = {
-        ready: downloads.filter((download) => download.status === 'completed').length,
-        active: downloads.filter(isActive).length,
-        failed: downloads.filter((download) => download.status === 'failed').length,
-    };
-    const data = (Object.keys(totals) as StatusKey[])
-        .map((status) => ({ status, count: totals[status], fill: `var(--color-${status})` }))
-        .filter((entry) => entry.count > 0);
+const StatusChart = memo(({ ready, active, failed }: StatusTotals) => {
+    const totals: StatusTotals = { ready, active, failed };
+    const total = ready + active + failed;
+    const data = useMemo(
+        () =>
+            (Object.entries({ ready, active, failed }) as [StatusKey, number][])
+                .map(([status, count]) => ({ status, count, fill: `var(--color-${status})` }))
+                .filter((entry) => entry.count > 0),
+        [ready, active, failed],
+    );
 
     return (
         <Card className="rounded-2xl">
@@ -104,7 +111,7 @@ const StatusChart = ({ downloads }: { downloads: Download[] }) => {
                                                 y={viewBox.cy}
                                                 className="fill-foreground text-2xl font-semibold"
                                             >
-                                                {downloads.length}
+                                                {total}
                                             </tspan>
                                             <tspan
                                                 x={viewBox.cx}
@@ -136,6 +143,6 @@ const StatusChart = ({ downloads }: { downloads: Download[] }) => {
             </CardContent>
         </Card>
     );
-};
+});
 
 export { SitesChart, StatusChart };

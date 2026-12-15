@@ -15,6 +15,14 @@ fn files_are_split_into_inclusive_ranges() {
 }
 
 #[test]
+fn segments_grow_with_the_file() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(transfer::preferred_segment_size(10 * MIB, 16), 4 * MIB);
+    assert_eq!(transfer::preferred_segment_size(1024 * MIB, 16), 16 * MIB);
+    assert_eq!(transfer::preferred_segment_size(10 * 1024 * MIB, 16), 32 * MIB);
+}
+
+#[test]
 fn content_range_totals_are_parsed() {
     assert_eq!(transfer::range_total("bytes 0-0/1234"), Some(1234));
     assert_eq!(transfer::range_total("bytes 0-0/*"), None);

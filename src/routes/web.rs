@@ -2,7 +2,8 @@ use laravel::http::middleware::Timeout;
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    api_access, download_files, download_posters, download_previews, download_retries, downloads, probes,
+    api_access, download_files, download_posters, download_previews, download_retries, downloads, probe_progress,
+    probes,
 };
 
 pub fn routes(route: &mut Router) {
@@ -14,6 +15,7 @@ pub fn routes(route: &mut Router) {
     route
         .post("/probes", probes::store)
         .middleware(Timeout::after(3.minutes()));
+    route.get("/probe-progress/{token}", probe_progress::show);
     route.post("/downloads", downloads::store);
     route.delete("/downloads/{download}", downloads::destroy);
     route.get("/downloads/{download}/file", download_files::show);

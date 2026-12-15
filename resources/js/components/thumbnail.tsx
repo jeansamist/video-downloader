@@ -4,8 +4,8 @@ import { cn } from '@/lib/utils';
 import type { Download } from '@/types/downloads';
 
 /**
- * A video poster with its length. Given a download, it falls back to a frame of the downloaded
- * video when the site's thumbnail won't load, and previews the video on hover.
+ * A video poster with its length. Given a finished download, it shows a frame of the downloaded
+ * video first and the site's thumbnail as the fallback, and previews the video on hover.
  */
 const Thumbnail = ({
     src,

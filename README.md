@@ -18,12 +18,13 @@ npm run dev     # http://localhost:8000 (server, queue, scheduler, Vite)
 
 ## How it works
 
-- **Probe** – the extractor tries yt-dlp, then the page's own markup, then a headless browser that
-  clicks play and captures the real stream URLs (HLS, DASH or files).
+- **Probe** – the extractor tries yt-dlp's site extractors when one claims the link; otherwise it
+  reads the page's own markup, yt-dlp's generic extractor and a headless browser that clicks play
+  and captures the real stream URLs (HLS, DASH or files) side by side. The form shows the stage it's at.
 - **Download** – plain files use a parallel range engine in Rust; streams go through yt-dlp.
   Separate video and audio tracks are joined with ffmpeg, never re-encoded.
-- **Library** – each finished video gets a poster frame (used when the site's thumbnail won't load)
-  and a short silent preview that plays on hover.
+- **Library** – each finished video gets a poster frame (shown before the site's thumbnail) and a
+  short silent preview that plays on hover, both made by a job on the `previews` queue.
 - **Storage** – asking again for the same link and quality reuses the file. Finished and failed
   downloads are cleared after `DOWNLOADER_KEEP_DAYS` days (7 by default; 0 keeps them).
 

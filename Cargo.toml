@@ -22,6 +22,9 @@ tracing = "0.1"
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
+# Dependencies (the HTTP stack, hashing, JSON) are built once, so optimizing them costs little...
 [profile.dev.package."*"]
 debug = false
+opt-level = 3

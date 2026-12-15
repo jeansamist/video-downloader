@@ -3,10 +3,10 @@ import type { Download } from '@/types/downloads';
 import { FilmIcon } from 'lucide-react';
 import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-/** Sites' thumbnail hosts often fail once and work a moment later, so each gets a few spaced-out tries. */
-const REMOTE_RETRIES = [800, 2500, 6000];
-/** The poster is made on the server from the video itself; one retry covers a slow first render. */
-const POSTER_RETRIES = [3000];
+/** Sites' thumbnail hosts sometimes fail once and work a moment later, so they get one more try. */
+const REMOTE_RETRIES = [1500];
+/** The poster is a local file the server answers for at once; a 404 means it isn't made yet. */
+const POSTER_RETRIES: number[] = [];
 const AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'wav', 'flac', 'weba']);
 
 /** The server-made poster and hover preview, which exist only once the video is on the server. */
@@ -55,8 +55,9 @@ interface VideoCoverProps {
 }
 
 /**
- * Fills its positioned parent with the best picture available: the site's thumbnail (retried),
- * then a frame from the downloaded video, then an icon. On hover it plays a short silent overview.
+ * Fills its positioned parent with the best picture available: a frame from the downloaded video
+ * (local, so fast), then the site's thumbnail (retried once), then an icon. On hover it plays a
+ * short silent overview.
  */
 const VideoCover = ({
     src,
@@ -70,8 +71,8 @@ const VideoCover = ({
     const sources = useMemo(
         () =>
             [
-                src ? { url: src, retries: REMOTE_RETRIES } : null,
                 posterUrl ? { url: posterUrl, retries: POSTER_RETRIES } : null,
+                src ? { url: src, retries: REMOTE_RETRIES } : null,
             ].filter((source) => source !== null),
         [src, posterUrl],
     );

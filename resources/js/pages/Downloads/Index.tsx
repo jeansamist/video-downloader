@@ -23,7 +23,7 @@ import {
     PlusIcon,
     RefreshCwIcon,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 interface Props {
     downloads: Download[];
@@ -48,18 +48,28 @@ const EMPTY: Record<Filter, string> = {
 export default function Index({ downloads }: Props) {
     const [filter, setFilter] = useState<Filter>('all');
     const [refreshing, setRefreshing] = useState(false);
-    const shown = downloads.filter(FILTERS[filter].matches);
+    const shown = useMemo(() => downloads.filter(FILTERS[filter].matches), [downloads, filter]);
+    const counts = useMemo(
+        () =>
+            Object.fromEntries(
+                (Object.keys(FILTERS) as Filter[]).map((key) => [key, downloads.filter(FILTERS[key].matches).length]),
+            ) as Record<Filter, number>,
+        [downloads],
+    );
 
-    const running = downloads.filter(isActive).length;
+    const running = counts.active;
     const { start, stop } = usePoll(1500, { only: ['downloads'] }, { autoStart: false });
     useEffect(() => {
         if (running) start();
         else stop();
     }, [running, start, stop]);
 
-    const completed = downloads.filter((download) => download.status === 'completed');
-    const failed = downloads.filter((download) => download.status === 'failed').length;
-    const bytes = completed.reduce((sum, download) => sum + (download.file_size ?? 0), 0);
+    const completed = useMemo(() => downloads.filter(FILTERS.ready.matches), [downloads]);
+    const failed = counts.failed;
+    const bytes = useMemo(() => completed.reduce((sum, download) => sum + (download.file_size ?? 0), 0), [completed]);
+    // Polling hands over a new list every time; the charts only redraw when what they show changed.
+    const siteKey = JSON.stringify(downloads.map((download) => download.extractor));
+    const sites = useMemo(() => JSON.parse(siteKey) as (string | null)[], [siteKey]);
     const share = (count: number) =>
         downloads.length ? `${Math.round((count / downloads.length) * 100)}%` : undefined;
 
@@ -133,10 +143,10 @@ export default function Index({ downloads }: Props) {
 
                     <section aria-label="Charts" className="grid grid-cols-1 gap-4 lg:grid-cols-12">
                         <div className="lg:col-span-8">
-                            <SitesChart downloads={downloads} />
+                            <SitesChart sites={sites} />
                         </div>
                         <div className="lg:col-span-4">
-                            <StatusChart downloads={downloads} />
+                            <StatusChart ready={completed.length} active={running} failed={failed} />
                         </div>
                     </section>
 
@@ -162,7 +172,7 @@ export default function Index({ downloads }: Props) {
                                                 variant="secondary"
                                                 className="h-4.5 min-w-4.5 px-1.5 text-[10px] tabular-nums"
                                             >
-                                                {downloads.filter(FILTERS[key].matches).length}
+                                                {counts[key]}
                                             </Badge>
                                         </TabsTrigger>
                                     ))}

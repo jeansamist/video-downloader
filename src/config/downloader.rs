@@ -19,7 +19,7 @@ pub struct Downloader {
     pub transfers: String,
 
     /// Parallel connections per file for segmented and fragmented downloads.
-    #[env("DOWNLOADER_CONNECTIONS", default = 8)]
+    #[env("DOWNLOADER_CONNECTIONS", default = 16)]
     pub connections: usize,
 
     /// The ffmpeg binary used to merge separate video and audio streams.

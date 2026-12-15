@@ -15,6 +15,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 /// servers refuse ranges above about 1 MiB for some streams), so the engine settles on the
 /// largest size the server accepts...
 pub const SEGMENT_SIZES: [u64; 3] = [4 * 1024 * 1024, 1024 * 1024, 256 * 1024];
+/// Big files get bigger segments, so each connection makes a few long requests rather than
+/// hundreds of short ones...
+const MAX_SEGMENT_SIZE: u64 = 32 * 1024 * 1024;
 const SEGMENT_ATTEMPTS: u32 = 5;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -103,7 +106,7 @@ async fn fetch_segments(
     connections: usize,
     progress: &Progress,
 ) -> laravel::Result<()> {
-    let size = segment_size(url, headers, total).await?;
+    let size = segment_size(url, headers, total, connections).await?;
     File::create(destination).await?.set_len(total).await?;
 
     task::map(segments(total, size), connections.max(1), async |(start, end)| {
@@ -114,9 +117,23 @@ async fn fetch_segments(
     Ok(())
 }
 
-/// The largest segment size the server serves in one request.
-async fn segment_size(url: &str, headers: &HashMap<String, String>, total: u64) -> laravel::Result<u64> {
-    for size in SEGMENT_SIZES {
+/// The segment size worth aiming for: about four segments per connection, within 4–32 MiB.
+pub fn preferred_segment_size(total: u64, connections: usize) -> u64 {
+    let per_connection = total / (connections.max(1) as u64 * 4);
+    per_connection.clamp(SEGMENT_SIZES[0], MAX_SEGMENT_SIZE)
+}
+
+/// The largest segment size, up to the preferred one, that the server serves in one request.
+async fn segment_size(
+    url: &str,
+    headers: &HashMap<String, String>,
+    total: u64,
+    connections: usize,
+) -> laravel::Result<u64> {
+    let preferred = preferred_segment_size(total, connections);
+    let larger = (preferred > SEGMENT_SIZES[0]).then_some(preferred);
+
+    for size in larger.into_iter().chain(SEGMENT_SIZES) {
         let end = size.min(total) - 1;
         let response = request(url, headers)
             .header("range", format!("bytes=0-{end}"))

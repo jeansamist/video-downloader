@@ -27,6 +27,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -74,6 +75,7 @@ OG_IMAGE = re.compile(
     r"""<meta[^>]+property\s*=\s*["']og:image["'][^>]*content\s*=\s*["']([^"']+)["']""", re.IGNORECASE
 )
 JSON_LD = re.compile(r"""<script[^>]+application/ld\+json[^>]*>(.*?)</script>""", re.IGNORECASE | re.DOTALL)
+MEDIA_EXTENSIONS = (".m3u8", ".mpd", ".mp4", ".m4v", ".webm", ".mov", ".mkv")
 HEIGHT_HINT = re.compile(r"(?<![0-9])(2160|1440|1080|720|540|480|360|240|144)p?(?![0-9])")
 
 
@@ -118,11 +120,12 @@ def main(argv: List[str]) -> int:
             return 1
 
     try:
-        emit(probe(argv[2]))
-        code = 0
+        answer, code = probe(argv[2]), 0
     except ExtractionError as error:
-        emit({"error": str(error)})
-        code = 1
+        answer, code = {"error": str(error)}, 1
+    with STAGE_LOCK:
+        CANCELLED.set()
+    emit(answer)
     finish_probe()
     # Strategies that lost the race may still be winding down in daemon threads...
     os._exit(code)
@@ -152,13 +155,15 @@ def probe(url: str) -> dict:
         if has_formats(result):
             return finished(result)
     else:
+        set_stage("page")
         race.start(probe_with_sniffer)
 
-    set_stage("page", release=True)
-    race.start(probe_with_generic)
-    race.start(probe_with_browser)
-
-    result = race.first()
+    result = race.first(wait=False)
+    if not has_formats(result):
+        set_stage("page", release=True)
+        race.start(probe_with_generic)
+        race.start(probe_with_browser)
+        result = race.first()
     if has_formats(result):
         return finished(result)
 
@@ -181,10 +186,13 @@ class Race:
         self.pending += 1
         threading.Thread(target=self._run, args=(strategy,), daemon=True).start()
 
-    def first(self) -> Optional[dict]:
+    def first(self, wait: bool = True) -> Optional[dict]:
         while self.pending:
             try:
-                result = self.results.get(timeout=max(0.1, self.deadline - time.monotonic()))
+                if wait:
+                    result = self.results.get(timeout=max(0.1, self.deadline - time.monotonic()))
+                else:
+                    result = self.results.get_nowait()
             except queue.Empty:
                 return None
             self.pending -= 1
@@ -216,14 +224,21 @@ def finished(result: dict) -> dict:
 
 
 def finish_probe() -> None:
-    CANCELLED.set()
     with RUNNING_LOCK:
         for process in list(RUNNING):
-            process.kill()
+            kill_group(process)
     # Give a headless browser a moment to close itself rather than orphaning Chromium...
+    give_up = time.monotonic() + 1.5
     for thread in threading.enumerate():
         if thread is not threading.current_thread() and thread.daemon:
-            thread.join(timeout=1.5)
+            thread.join(timeout=max(0, give_up - time.monotonic()))
+
+
+def kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        process.kill()
 
 
 def remaining(deadline: float, cap: float) -> float:
@@ -236,6 +251,8 @@ def remaining(deadline: float, cap: float) -> float:
 def set_stage(stage: str, hold: bool = False, release: bool = False) -> None:
     """Reports what the probe is doing now; stages from background work wait while one is held."""
     with STAGE_LOCK:
+        if CANCELLED.is_set():
+            return
         if release:
             STAGE_STATE["held"] = False
         elif STAGE_STATE["held"]:
@@ -245,7 +262,7 @@ def set_stage(stage: str, hold: bool = False, release: bool = False) -> None:
         if STAGE_STATE["current"] == stage:
             return
         STAGE_STATE["current"] = stage
-    emit({"event": "stage", "stage": stage})
+        emit({"event": "stage", "stage": stage})
 
 
 def download(spec: dict) -> None:
@@ -274,6 +291,8 @@ def download(spec: dict) -> None:
 
 def has_site_extractor(url: str) -> Optional[bool]:
     """Whether a dedicated yt-dlp extractor claims the URL, or None when yt-dlp isn't importable."""
+    if urllib.parse.urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS):
+        return False
     try:
         from yt_dlp.extractor import gen_extractor_classes  # type: ignore
     except Exception:
@@ -337,7 +356,10 @@ def run_tracked(args: List[str], timeout: float) -> Tuple[str, str, int]:
     if CANCELLED.is_set():
         raise ExtractionError("Cancelled.")
     try:
-        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Its own process group, so killing it also stops the one-file binary's unpacked child...
+        process = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+        )
     except FileNotFoundError:
         raise ExtractionError("yt-dlp is not installed on the server.")
 
@@ -346,7 +368,7 @@ def run_tracked(args: List[str], timeout: float) -> Tuple[str, str, int]:
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        process.kill()
+        kill_group(process)
         process.communicate()
         raise ExtractionError("The site took too long to respond.")
     finally:
@@ -588,6 +610,20 @@ def guess_height(text: str) -> Optional[int]:
 
 
 def probe_with_sniffer(url: str, deadline: float) -> Optional[dict]:
+    if urllib.parse.urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS):
+        formats = formats_from_candidates([url], referer=url)
+        if formats:
+            return {
+                "strategy": "direct-link",
+                "title": url_basename(url),
+                "thumbnail": None,
+                "duration": next((f.pop("_duration") for f in formats if f.get("_duration")), None),
+                "uploader": urllib.parse.urlparse(url).hostname,
+                "extractor": "Generic",
+                "webpage_url": url,
+                "formats": [strip_private(f) for f in formats],
+            }
+
     page, final_url = fetch_text(url, timeout=remaining(deadline, PAGE_TIMEOUT))
     candidates = media_candidates(page, final_url)
     formats = formats_from_candidates(candidates, referer=final_url) if candidates else []
@@ -622,11 +658,14 @@ def probe_iframes(iframes: List[str], deadline: float) -> Optional[dict]:
         except ExtractionError:
             return None
 
-    with ThreadPoolExecutor(max_workers=len(players)) as pool:
+    pool = ThreadPoolExecutor(max_workers=len(players))
+    try:
         for embedded in pool.map(attempt, players):
             if has_formats(embedded):
                 return embedded
-    return None
+        return None
+    finally:
+        pool.shutdown(wait=False)
 
 
 def is_noise(url: str) -> bool:

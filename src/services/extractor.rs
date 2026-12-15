@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use laravel::prelude::*;
-use laravel::process::Process;
+use laravel::process::{OutputKind, Process};
 use laravel::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +48,9 @@ pub struct MediaFormat {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub streams: Vec<MediaStream>,
+    /// yt-dlp's saved answer from the probe, so the download doesn't extract the page again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_json: Option<String>,
 }
 
 /// A plain HTTP(S) file that the Rust engine can fetch with parallel range requests.
@@ -82,11 +85,40 @@ enum Event {
 #[error("{0}")]
 pub struct ExtractorFailed(pub String);
 
-pub async fn probe(url: &str) -> laravel::Result<Probe> {
+/// Reads a page, calling `on_stage` with each stage the extractor reports as it works.
+pub async fn probe<F, Stage>(url: &str, mut on_stage: F) -> laravel::Result<Probe>
+where
+    F: FnMut(String) -> Stage,
+    Stage: Future<Output = ()>,
+{
     let config = laravel::config().section::<Downloader>().clone();
 
-    let result = command(&config, ["probe", url]).timeout(3.minutes()).run().await?;
-    let output: serde_json::Value = serde_json::from_str(result.output().trim())
+    let mut process = command(&config, ["probe", url]).timeout(3.minutes()).start()?;
+    let mut chunks = process.chunks();
+    let mut buffer = String::new();
+    let mut answer = String::new();
+
+    while let Some(output) = chunks.next().await {
+        if output.kind() != OutputKind::Stdout {
+            continue;
+        }
+        buffer.push_str(&output.text());
+
+        while let Some(newline) = buffer.find('\n') {
+            let line: String = buffer.drain(..=newline).collect();
+            match serde_json::from_str::<Event>(line.trim()) {
+                Ok(Event::Stage { stage }) => on_stage(stage).await,
+                _ if !line.trim().is_empty() => answer = line,
+                _ => {}
+            }
+        }
+    }
+    if !buffer.trim().is_empty() {
+        answer = buffer;
+    }
+
+    let result = process.wait().await?;
+    let output: serde_json::Value = serde_json::from_str(answer.trim())
         .map_err(|_| ExtractorFailed(fallback_message(result.error_output().as_ref())))?;
 
     if let Some(message) = output.get("error").and_then(|error| error.as_str()) {

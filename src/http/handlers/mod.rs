@@ -5,4 +5,5 @@ pub mod download_posters;
 pub mod download_previews;
 pub mod download_retries;
 pub mod downloads;
+pub mod probe_progress;
 pub mod probes;

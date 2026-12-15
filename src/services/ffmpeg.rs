@@ -76,6 +76,8 @@ pub async fn preview(input: &Path, output: &Path, duration: Option<f64>) -> lara
             "veryfast",
             "-crf",
             "30",
+            "-threads",
+            "2",
             "-movflags",
             "+faststart",
         ]

@@ -63,6 +63,28 @@ async fn posters_are_private_and_only_for_finished_videos(app: Application) -> l
     Ok(())
 }
 
+#[laravel::test]
+async fn a_missing_poster_is_queued_instead_of_made_during_the_request(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let processes = process::fake();
+    let download = create!(Download::factory().completed("/missing/clip.mp4", "clip.mp4") { owner: OWNER }).await?;
+    let directory = process_download::directory_for(&download);
+    std::fs::create_dir_all(&directory)?;
+
+    for path in ["poster", "preview"] {
+        app.get(format!("/downloads/{}/{path}", download.id))
+            .with_session(visitor(OWNER))
+            .await
+            .assert_not_found();
+    }
+
+    processes.assert_nothing_ran();
+    queue.assert_pushed_times::<MakePreviews>(1);
+    queue.assert_pushed_where::<MakePreviews>(|job| job.queue() == "previews");
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 #[test]
 fn previews_sample_the_whole_video() {
     assert_eq!(ffmpeg::clip_starts(None), vec![0.0]);

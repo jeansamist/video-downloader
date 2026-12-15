@@ -31,19 +31,20 @@ interface Props {
 
 const STEPS = ['Paste a link', 'Pick a format', 'Save'];
 
-const PROBE_MESSAGES = [
-    'Opening the page…',
-    'Looking for formats and sizes…',
-    'Checking streams the page loads itself…',
-    'Some sites take a little longer…',
-];
+/** What the extractor reports while it reads a link (see `extractor/extract.py`). */
+const PROBE_STAGES: Record<string, string> = {
+    site: 'Asking the site for its formats…',
+    page: 'Reading the page for video links…',
+    browser: 'Playing the page in a headless browser…',
+    streams: 'Checking each stream’s quality and size…',
+};
 
 export default function Create({ current, recent }: Props) {
     const { url } = usePage();
     const sharedLink = new URLSearchParams(url.split('?')[1] ?? '').get('url');
 
     const [probe, setProbe] = useState<ProbeResult | null>(null);
-    const [probing, setProbing] = useState(false);
+    const [probing, setProbing] = useState<string | null>(null);
 
     const step = probe || probing ? 1 : current ? 2 : 0;
     const tracking = !probe && !probing ? current : null;
@@ -67,18 +68,18 @@ export default function Create({ current, recent }: Props) {
 
             <ProbeForm
                 initialUrl={sharedLink}
-                onStart={() => {
+                onStart={(progress) => {
                     setProbe(null);
-                    setProbing(true);
+                    setProbing(progress);
                 }}
                 onResult={(result) => {
-                    setProbing(false);
+                    setProbing(null);
                     setProbe(result);
                 }}
-                onFail={() => setProbing(false)}
+                onFail={() => setProbing(null)}
             />
 
-            {probing ? <ProbeSkeleton /> : null}
+            {probing ? <ProbeSkeleton key={probing} progress={probing} /> : null}
             {probe ? <ProbeCard probe={probe} onDismiss={() => setProbe(null)} /> : null}
             {tracking ? <Tracking download={tracking} /> : null}
 
@@ -194,11 +195,14 @@ const Recent = ({ downloads }: { downloads: Download[] }) => (
     </section>
 );
 
-const ProbeSkeleton = () => {
-    const [message, setMessage] = useState(0);
+/** While the server reads the link: the stage it is really at, and how long it has taken so far. */
+const ProbeSkeleton = ({ progress }: { progress: string }) => {
+    const stage = useProbeStage(progress);
+    const [seconds, setSeconds] = useState(0);
 
     useEffect(() => {
-        const timer = setInterval(() => setMessage((index) => Math.min(index + 1, PROBE_MESSAGES.length - 1)), 4000);
+        const started = Date.now();
+        const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 500);
         return () => clearInterval(timer);
     }, []);
 
@@ -209,11 +213,47 @@ const ProbeSkeleton = () => {
                 <div className="flex flex-1 flex-col gap-3">
                     <Skeleton className="h-5 w-3/4" />
                     <Skeleton className="h-4 w-1/3" />
-                    <p className="text-sm text-muted-foreground" aria-live="polite">
-                        {PROBE_MESSAGES[message]}
+                    <p className="flex items-baseline justify-between gap-3 text-sm text-muted-foreground">
+                        <span aria-live="polite">{(stage && PROBE_STAGES[stage]) ?? 'Opening the link…'}</span>
+                        <span className="tabular-nums" aria-label={`${seconds} seconds so far`}>
+                            {seconds}s
+                        </span>
                     </p>
                 </div>
             </CardContent>
         </Card>
     );
+};
+
+/** Polls the stage a running probe reported, every half second, until the probe answers. */
+const useProbeStage = (progress: string) => {
+    const [stage, setStage] = useState<string | null>(null);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        let waiting = false;
+        const poll = async () => {
+            if (waiting) return;
+            waiting = true;
+            try {
+                const response = await fetch(`/probe-progress/${progress}`, {
+                    headers: { Accept: 'application/json' },
+                    signal: controller.signal,
+                });
+                const payload = (await response.json()) as { stage: string | null };
+                if (payload.stage) setStage(payload.stage);
+            } catch {
+                // A missed poll only delays the next stage by half a second...
+            } finally {
+                waiting = false;
+            }
+        };
+        const timer = setInterval(poll, 500);
+        return () => {
+            clearInterval(timer);
+            controller.abort();
+        };
+    }, [progress]);
+
+    return stage;
 };
