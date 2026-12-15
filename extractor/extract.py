@@ -927,7 +927,8 @@ def probe_with_browser(url: str, deadline: float) -> Optional[dict]:
 
             def block(route):
                 request = route.request
-                if request.resource_type in ("image", "font", "stylesheet") or any(
+                # Stylesheets stay: without them many players never lay out a clickable play button.
+                if request.resource_type in ("image", "font") or any(
                     host in request.url for host in AD_HOSTS
                 ):
                     route.abort()
