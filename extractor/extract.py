@@ -160,9 +160,11 @@ def probe(url: str) -> dict:
 
     result = race.first(wait=False)
     if not has_formats(result):
-        set_stage("page", release=True)
+        if STAGE_STATE["held"]:
+            set_stage("page", release=True)
         race.start(probe_with_generic)
-        race.start(probe_with_browser)
+        if not is_media_link(url):
+            race.start(probe_with_browser)
         result = race.first()
     if has_formats(result):
         return finished(result)
@@ -211,6 +213,10 @@ class Race:
         except Exception as error:  # A crashing strategy must not hide what the others find...
             print(f"{strategy.__name__} failed: {error!r}", file=sys.stderr)
         self.results.put(result)
+
+
+def is_media_link(url: str) -> bool:
+    return urllib.parse.urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS)
 
 
 def has_formats(result: Optional[dict]) -> bool:
@@ -291,7 +297,7 @@ def download(spec: dict) -> None:
 
 def has_site_extractor(url: str) -> Optional[bool]:
     """Whether a dedicated yt-dlp extractor claims the URL, or None when yt-dlp isn't importable."""
-    if urllib.parse.urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS):
+    if is_media_link(url):
         return False
     try:
         from yt_dlp.extractor import gen_extractor_classes  # type: ignore
@@ -610,7 +616,7 @@ def guess_height(text: str) -> Optional[int]:
 
 
 def probe_with_sniffer(url: str, deadline: float) -> Optional[dict]:
-    if urllib.parse.urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS):
+    if is_media_link(url):
         formats = formats_from_candidates([url], referer=url)
         if formats:
             return {
