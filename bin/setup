@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# One-time setup: .env, app key, npm packages, database, and the extractor's headless browser.
+# Safe to run again: it only fills in what's missing.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+for tool in cargo npm python3 ffmpeg yt-dlp; do
+  command -v "$tool" >/dev/null 2>&1 || echo "warning: '$tool' isn't installed (macOS: brew install $tool; Rust: https://rustup.rs)" >&2
+done
+
+[ -f .env ] || cp .env.example .env
+grep -q '^APP_KEY=..*' .env || cargo run --quiet -- key:generate
+npm install
+cargo run --quiet -- migrate
+bash extractor/setup.sh
+
+echo "Downloader ready. Start it with: npm run dev  (http://localhost:8000)"
