@@ -93,7 +93,7 @@ where
 {
     let config = laravel::config().section::<Downloader>().clone();
 
-    let mut process = command(&config, ["probe", url]).timeout(3.minutes()).start()?;
+    let mut process = command(&config, ["probe", url]).timeout(24.hours()).start()?;
     let mut chunks = process.chunks();
     let mut buffer = String::new();
     let mut answer = String::new();

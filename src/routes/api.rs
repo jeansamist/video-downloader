@@ -9,7 +9,7 @@ pub fn routes(route: &mut Router) {
     route.middleware(require_api_token).group(|route| {
         route
             .post("/probes", probes::store)
-            .middleware(Timeout::after(3.minutes()));
+            .middleware(Timeout::none());
         route.post("/downloads", downloads::store);
         route.get("/downloads/{download}", downloads::show);
         route.delete("/downloads/{download}", downloads::destroy);

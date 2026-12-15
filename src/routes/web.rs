@@ -14,7 +14,7 @@ pub fn routes(route: &mut Router) {
     // Some sites take a while to resolve (YouTube solves a JavaScript challenge first)...
     route
         .post("/probes", probes::store)
-        .middleware(Timeout::after(3.minutes()));
+        .middleware(Timeout::none());
     route.get("/probe-progress/{token}", probe_progress::show);
     route.post("/downloads", downloads::store);
     route.delete("/downloads/{download}", downloads::destroy);

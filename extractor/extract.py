@@ -52,7 +52,8 @@ CONNECTIONS = int(os.environ.get("VD_CONNECTIONS", "8"))
 COOKIES = os.environ.get("VD_COOKIES")
 ALLOW_PRIVATE = os.environ.get("VD_ALLOW_PRIVATE_HOSTS") == "1"
 # The whole probe has to answer well inside the app's 3-minute request limit.
-PROBE_BUDGET = float(os.environ.get("VD_PROBE_BUDGET", "75"))
+# Seconds a whole probe may take; 0 (the default) means no limit.
+PROBE_BUDGET = float(os.environ.get("VD_PROBE_BUDGET", "0"))
 PAGE_TIMEOUT = 15
 HTTP_TIMEOUT = 8
 CANDIDATE_WORKERS = 8
@@ -133,7 +134,7 @@ def main(argv: List[str]) -> int:
 
 def probe(url: str) -> dict:
     """Site extractors first when one claims the URL, then the page and the browser together."""
-    deadline = time.monotonic() + PROBE_BUDGET
+    deadline = time.monotonic() + PROBE_BUDGET if PROBE_BUDGET > 0 else float("inf")
     ensure_public(url)
     prune_info_files()
     failures: List[str] = []
