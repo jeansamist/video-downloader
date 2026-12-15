@@ -134,7 +134,8 @@ def main(argv: List[str]) -> int:
 
 def probe(url: str) -> dict:
     """Site extractors first when one claims the URL, then the page and the browser together."""
-    deadline = time.monotonic() + PROBE_BUDGET if PROBE_BUDGET > 0 else float("inf")
+    # "No limit" is a day: waits and joins need a finite timeout.
+    deadline = time.monotonic() + (PROBE_BUDGET if PROBE_BUDGET > 0 else 24 * 60 * 60)
     ensure_public(url)
     prune_info_files()
     failures: List[str] = []
