@@ -4,41 +4,59 @@
 Resolves a page URL into downloadable formats and downloads a chosen format.
 Talks to the Rust app over stdout using JSON (``probe``) and JSON lines (``download``).
 
-Strategies, tried in order:
-  1. yt-dlp's site extractors (1800+ sites, HLS/DASH, signature deciphering).
-  2. A page sniffer that finds manifests (.m3u8/.mpd), <video>/<source> tags,
-     Open Graph / JSON-LD video URLs and embedded iframes.
-  3. An optional headless browser (Playwright) that plays the page and captures the
-     network requests behind blob:/MediaSource players.
+Strategies:
+  1. yt-dlp's site extractors (1800+ sites, HLS/DASH, signature deciphering), when one
+     claims the URL.
+  2. Otherwise, side by side, first with formats wins: a page sniffer that finds manifests
+     (.m3u8/.mpd), <video>/<source> tags, Open Graph / JSON-LD video URLs and embedded
+     iframes; yt-dlp's generic extractor; and an optional headless browser (Playwright)
+     that plays the page and captures the network requests behind blob:/MediaSource players.
+
+``probe`` prints ``{"event": "stage", ...}`` lines while it works, then the result as the
+last line. The whole probe shares one time budget (VD_PROBE_BUDGET seconds).
 
 Only the standard library is required. Python 3.9+.
 """
 
+import functools
+import hashlib
 import html
 import ipaddress
 import json
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
-from typing import Dict, Iterable, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 YTDLP = os.environ.get("VD_YTDLP") or shutil.which("yt-dlp") or "yt-dlp"
+ARIA2C = shutil.which("aria2c")
 CONNECTIONS = int(os.environ.get("VD_CONNECTIONS", "8"))
 COOKIES = os.environ.get("VD_COOKIES")
 ALLOW_PRIVATE = os.environ.get("VD_ALLOW_PRIVATE_HOSTS") == "1"
-HTTP_TIMEOUT = 20
+# The whole probe has to answer well inside the app's 3-minute request limit.
+PROBE_BUDGET = float(os.environ.get("VD_PROBE_BUDGET", "75"))
+PAGE_TIMEOUT = 15
+HTTP_TIMEOUT = 8
+CANDIDATE_WORKERS = 8
+INFO_DIR = os.path.join(tempfile.gettempdir(), "video-downloader-info")
+INFO_MAX_AGE = 3 * 3600
 
 MEDIA_URL = re.compile(
     r"""https?:(?:\\?/){2}[^\s"'<>`]+?\.(?:m3u8|mpd|mp4|m4v|webm|mov|mkv|flv|ts)(?:\?[^\s"'<>`\\]*)?(?=[\s"'<>`\\]|$)""",
@@ -63,6 +81,24 @@ class ExtractionError(Exception):
     pass
 
 
+class DrmProtected(ExtractionError):
+    pass
+
+
+class UnsupportedUrl(ExtractionError):
+    pass
+
+
+# Set once the probe has its answer, so strategies still running stop early.
+CANCELLED = threading.Event()
+RUNNING: set = set()
+RUNNING_LOCK = threading.Lock()
+STAGES = ("site", "page", "browser", "streams")
+STAGE_STATE = {"current": None, "held": False}
+STAGE_LOCK = threading.Lock()
+EMIT_LOCK = threading.Lock()
+
+
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
@@ -73,38 +109,143 @@ def main(argv: List[str]) -> int:
         print("usage: extract.py probe <url> | download <spec-json>", file=sys.stderr)
         return 2
 
-    try:
-        if argv[1] == "probe":
-            print(json.dumps(probe(argv[2])))
-        else:
+    if argv[1] == "download":
+        try:
             download(json.loads(argv[2]))
-        return 0
-    except ExtractionError as error:
-        if argv[1] == "download":
+            return 0
+        except ExtractionError as error:
             emit({"event": "error", "message": str(error)})
-        else:
-            print(json.dumps({"error": str(error)}))
-        return 1
+            return 1
+
+    try:
+        emit(probe(argv[2]))
+        code = 0
+    except ExtractionError as error:
+        emit({"error": str(error)})
+        code = 1
+    finish_probe()
+    # Strategies that lost the race may still be winding down in daemon threads...
+    os._exit(code)
 
 
 def probe(url: str) -> dict:
+    """Site extractors first when one claims the URL, then the page and the browser together."""
+    deadline = time.monotonic() + PROBE_BUDGET
     ensure_public(url)
-    failures = []
+    prune_info_files()
+    failures: List[str] = []
+    race = Race(url, deadline, failures)
 
-    for strategy in (probe_with_ytdlp, probe_with_sniffer, probe_with_browser):
+    if has_site_extractor(url) is not False:
+        set_stage("site", hold=True)
+        # The page fetch overlaps yt-dlp's start-up; its answer is only used if yt-dlp has none...
+        race.start(probe_with_sniffer)
         try:
-            result = strategy(url)
+            result = probe_with_ytdlp(url, deadline, site_only=True)
+        except UnsupportedUrl:
+            result = None
+        except DrmProtected:
+            raise
         except ExtractionError as error:
-            failures.append(str(error))
-            continue
+            failures.insert(0, str(error))
+            result = None
+        if has_formats(result):
+            return finished(result)
+    else:
+        race.start(probe_with_sniffer)
 
-        if result and result.get("formats"):
-            result["formats"] = sort_formats(result["formats"])
-            result.setdefault("tags", [])
-            return result
+    set_stage("page", release=True)
+    race.start(probe_with_generic)
+    race.start(probe_with_browser)
 
-    reason = failures[0] if failures else "No playable video was found on this page."
-    raise ExtractionError(reason)
+    result = race.first()
+    if has_formats(result):
+        return finished(result)
+
+    if time.monotonic() >= deadline and not failures:
+        raise ExtractionError("The site took too long to respond.")
+    raise ExtractionError(failures[0] if failures else "No playable video was found on this page.")
+
+
+class Race:
+    """Runs strategies side by side on daemon threads; the first one with formats wins."""
+
+    def __init__(self, url: str, deadline: float, failures: List[str]):
+        self.url = url
+        self.deadline = deadline
+        self.failures = failures
+        self.results: "queue.Queue[Optional[dict]]" = queue.Queue()
+        self.pending = 0
+
+    def start(self, strategy: Callable[[str, float], Optional[dict]]) -> None:
+        self.pending += 1
+        threading.Thread(target=self._run, args=(strategy,), daemon=True).start()
+
+    def first(self) -> Optional[dict]:
+        while self.pending:
+            try:
+                result = self.results.get(timeout=max(0.1, self.deadline - time.monotonic()))
+            except queue.Empty:
+                return None
+            self.pending -= 1
+            if has_formats(result):
+                return result
+        return None
+
+    def _run(self, strategy) -> None:
+        result = None
+        try:
+            result = strategy(self.url, self.deadline)
+        except UnsupportedUrl:
+            pass
+        except ExtractionError as error:
+            self.failures.append(str(error))
+        except Exception as error:  # A crashing strategy must not hide what the others find...
+            print(f"{strategy.__name__} failed: {error!r}", file=sys.stderr)
+        self.results.put(result)
+
+
+def has_formats(result: Optional[dict]) -> bool:
+    return bool(result and result.get("formats"))
+
+
+def finished(result: dict) -> dict:
+    result["formats"] = sort_formats(result["formats"])
+    result.setdefault("tags", [])
+    return result
+
+
+def finish_probe() -> None:
+    CANCELLED.set()
+    with RUNNING_LOCK:
+        for process in list(RUNNING):
+            process.kill()
+    # Give a headless browser a moment to close itself rather than orphaning Chromium...
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread() and thread.daemon:
+            thread.join(timeout=1.5)
+
+
+def remaining(deadline: float, cap: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 1:
+        raise ExtractionError("The site took too long to respond.")
+    return min(cap, left)
+
+
+def set_stage(stage: str, hold: bool = False, release: bool = False) -> None:
+    """Reports what the probe is doing now; stages from background work wait while one is held."""
+    with STAGE_LOCK:
+        if release:
+            STAGE_STATE["held"] = False
+        elif STAGE_STATE["held"]:
+            return
+        if hold:
+            STAGE_STATE["held"] = True
+        if STAGE_STATE["current"] == stage:
+            return
+        STAGE_STATE["current"] = stage
+    emit({"event": "stage", "stage": stage})
 
 
 def download(spec: dict) -> None:
@@ -115,6 +256,14 @@ def download(spec: dict) -> None:
 
     target = fmt.get("manifest_url") or spec["url"]
     ensure_public(target)
+    info_json = fmt.get("info_json")
+    if info_json and os.path.isfile(info_json):
+        try:
+            download_with_ytdlp(target, fmt, out_dir, basename, info_json=info_json)
+            return
+        except ExtractionError:
+            # The saved stream addresses may have expired; extracting again gets fresh ones...
+            pass
     download_with_ytdlp(target, fmt, out_dir, basename)
 
 
@@ -123,30 +272,52 @@ def download(spec: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def probe_with_ytdlp(url: str) -> Optional[dict]:
+def has_site_extractor(url: str) -> Optional[bool]:
+    """Whether a dedicated yt-dlp extractor claims the URL, or None when yt-dlp isn't importable."""
+    try:
+        from yt_dlp.extractor import gen_extractor_classes  # type: ignore
+    except Exception:
+        return None
+    return any(ie.ie_key() != "Generic" and ie.suitable(url) for ie in gen_extractor_classes())
+
+
+def probe_with_generic(url: str, deadline: float) -> Optional[dict]:
+    return probe_with_ytdlp(url, deadline, generic_only=True)
+
+
+def probe_with_ytdlp(
+    url: str, deadline: float, site_only: bool = False, generic_only: bool = False, cap: float = 60
+) -> Optional[dict]:
     args = [YTDLP, "--dump-single-json", "--no-playlist", "--no-warnings", "--no-check-certificate"]
+    if site_only:
+        args += ["--ies", "default,-generic"]
+    elif generic_only:
+        args += ["--ies", "generic"]
     if COOKIES:
         args += ["--cookies", COOKIES]
 
-    try:
-        completed = subprocess.run(args + [url], capture_output=True, text=True, timeout=90)
-    except FileNotFoundError:
-        raise ExtractionError("yt-dlp is not installed on the server.")
-    except subprocess.TimeoutExpired:
-        raise ExtractionError("The site took too long to respond.")
+    stdout, stderr, code = run_tracked(args + [url], remaining(deadline, cap))
 
-    if completed.returncode != 0:
-        message = last_error_line(completed.stderr)
+    if code != 0:
+        message = last_error_line(stderr)
+        if "unsupported url" in message.lower() or "no suitable extractor" in message.lower():
+            raise UnsupportedUrl(message)
         if "drm" in message.lower():
-            raise ExtractionError("This video is DRM protected and can't be downloaded.")
+            raise DrmProtected("This video is DRM protected and can't be downloaded.")
         raise ExtractionError(message or "yt-dlp could not read this page.")
 
-    info = json.loads(completed.stdout)
+    info = json.loads(stdout)
     if info.get("_type") == "playlist":
         entries = [entry for entry in info.get("entries") or [] if entry]
         if not entries:
             return None
         info = entries[0]
+
+    formats = formats_from_ytdlp(info)
+    saved = save_info(info) if formats else None
+    for fmt in formats:
+        if saved:
+            fmt["info_json"] = saved
 
     return {
         "strategy": "yt-dlp",
@@ -157,8 +328,59 @@ def probe_with_ytdlp(url: str) -> Optional[dict]:
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "webpage_url": info.get("webpage_url") or url,
         "tags": page_tags(info),
-        "formats": formats_from_ytdlp(info),
+        "formats": formats,
     }
+
+
+def run_tracked(args: List[str], timeout: float) -> Tuple[str, str, int]:
+    """Runs a command that the probe can kill as soon as another strategy wins."""
+    if CANCELLED.is_set():
+        raise ExtractionError("Cancelled.")
+    try:
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except FileNotFoundError:
+        raise ExtractionError("yt-dlp is not installed on the server.")
+
+    with RUNNING_LOCK:
+        RUNNING.add(process)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise ExtractionError("The site took too long to respond.")
+    finally:
+        with RUNNING_LOCK:
+            RUNNING.discard(process)
+    return stdout, stderr, process.returncode
+
+
+def save_info(info: dict) -> Optional[str]:
+    """Keeps yt-dlp's answer so the download can skip extracting the page a second time."""
+    try:
+        os.makedirs(INFO_DIR, mode=0o700, exist_ok=True)
+        name = hashlib.sha1(f"{info.get('webpage_url')}{time.time()}".encode()).hexdigest()
+        path = os.path.join(INFO_DIR, name + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(info, handle)
+        return path
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def prune_info_files() -> None:
+    try:
+        entries = os.scandir(INFO_DIR)
+    except OSError:
+        return
+    cutoff = time.time() - INFO_MAX_AGE
+    with entries:
+        for entry in entries:
+            try:
+                if entry.name.endswith(".json") and entry.stat().st_mtime < cutoff:
+                    os.remove(entry.path)
+            except OSError:
+                continue
 
 
 def page_tags(info: dict) -> List[str]:
@@ -176,7 +398,7 @@ def formats_from_ytdlp(info: dict) -> List[dict]:
     raw = [f for f in raw if is_real_format(f)]
 
     if raw and all(f.get("has_drm") for f in raw):
-        raise ExtractionError("This video is DRM protected and can't be downloaded.")
+        raise DrmProtected("This video is DRM protected and can't be downloaded.")
     raw = [f for f in raw if not f.get("has_drm")]
 
     audio = best_audio([f for f in raw if is_audio_only(f)], duration)
@@ -365,21 +587,16 @@ def guess_height(text: str) -> Optional[int]:
 # ---------------------------------------------------------------------------
 
 
-def probe_with_sniffer(url: str) -> Optional[dict]:
-    page, final_url = fetch_text(url)
+def probe_with_sniffer(url: str, deadline: float) -> Optional[dict]:
+    page, final_url = fetch_text(url, timeout=remaining(deadline, PAGE_TIMEOUT))
     candidates = media_candidates(page, final_url)
-    formats = formats_from_candidates(candidates, referer=final_url)
+    formats = formats_from_candidates(candidates, referer=final_url) if candidates else []
 
     if not formats:
-        for iframe in iframe_sources(page, final_url)[:3]:
-            try:
-                embedded = probe_with_ytdlp(iframe)
-            except ExtractionError:
-                continue
-            if embedded and embedded.get("formats"):
-                embedded["strategy"] = "iframe"
-                return embedded
-        return None
+        embedded = probe_iframes(iframe_sources(page, final_url), deadline)
+        if embedded:
+            embedded["strategy"] = "iframe"
+        return embedded
 
     return {
         "strategy": "page-sniffer",
@@ -391,6 +608,30 @@ def probe_with_sniffer(url: str) -> Optional[dict]:
         "webpage_url": final_url,
         "formats": [strip_private(f) for f in formats],
     }
+
+
+def probe_iframes(iframes: List[str], deadline: float) -> Optional[dict]:
+    """Embedded players, checked side by side; ads, widgets and captchas never hold a video."""
+    players = [src for src in iframes if not is_noise(src)][:3]
+    if not players:
+        return None
+
+    def attempt(src: str) -> Optional[dict]:
+        try:
+            return probe_with_ytdlp(src, deadline, cap=25)
+        except ExtractionError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=len(players)) as pool:
+        for embedded in pool.map(attempt, players):
+            if has_formats(embedded):
+                return embedded
+    return None
+
+
+def is_noise(url: str) -> bool:
+    lowered = url.lower()
+    return any(host in lowered for host in AD_HOSTS + NON_VIDEO_HOSTS)
 
 
 def media_candidates(page: str, base: str) -> List[str]:
@@ -411,22 +652,28 @@ def media_candidates(page: str, base: str) -> List[str]:
 
 
 def formats_from_candidates(candidates: Iterable[str], referer: str) -> List[dict]:
-    formats: List[dict] = []
     headers = {"Referer": referer, "User-Agent": USER_AGENT}
+    urls = [url for url in candidates if not is_noise(url)][:12]
+    if not urls:
+        return []
+    set_stage("streams")
 
-    for url in list(candidates)[:12]:
+    def check(url: str) -> List[dict]:
+        if CANCELLED.is_set():
+            return []
         path = urllib.parse.urlparse(url).path.lower()
         try:
             if path.endswith(".m3u8"):
-                formats.extend(hls_formats(url, headers))
-            elif path.endswith(".mpd"):
-                formats.extend(dash_formats(url, headers))
-            else:
-                direct = direct_format(url, headers)
-                if direct:
-                    formats.append(direct)
+                return hls_formats(url, headers)
+            if path.endswith(".mpd"):
+                return dash_formats(url, headers)
+            direct = direct_format(url, headers)
+            return [direct] if direct else []
         except (ExtractionError, urllib.error.URLError, OSError, ET.ParseError, ValueError):
-            continue
+            return []
+
+    with ThreadPoolExecutor(max_workers=min(CANDIDATE_WORKERS, len(urls))) as pool:
+        formats = [fmt for found in pool.map(check, urls) for fmt in found]
 
     return dedupe_by(formats, lambda f: (f["label"], f["protocol"], f.get("manifest_url") or f["streams"][0]["url"]))
 
@@ -576,9 +823,12 @@ def json_ld_videos(block: str, base: str) -> List[str]:
 
 AD_HOSTS = ("doubleclick.net", "googlesyndication.com", "googleadservices.com", "adnxs.com", "exoclick.com",
             "trafficjunky", "juicyads.com", "popads.net", "taboola.com", "outbrain.com", "criteo.")
+NON_VIDEO_HOSTS = ("google.com/recaptcha", "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com",
+                   "googletagmanager.com", "facebook.com/plugins", "platform.twitter.com", "disqus.com",
+                   "addthis.com", "sharethis.com", "accounts.google.com", "about:blank")
 
 
-def probe_with_browser(url: str) -> Optional[dict]:
+def probe_with_browser(url: str, deadline: float) -> Optional[dict]:
     """Loads the page in headless Chromium and records the streams its own player requests.
 
     This is the strategy for single-page apps whose video address is built by JavaScript at
@@ -587,6 +837,8 @@ def probe_with_browser(url: str) -> Optional[dict]:
     URLs keep working for the download.
     """
     try:
+        from playwright.sync_api import Error as PlaywrightError  # type: ignore
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout  # type: ignore
         from playwright.sync_api import sync_playwright  # type: ignore
     except ImportError:
         raise ExtractionError(
@@ -595,6 +847,8 @@ def probe_with_browser(url: str) -> Optional[dict]:
         )
 
     captured: List[str] = []
+    found = threading.Event()
+    last_capture = [0.0]
     stream_types = ("mpegurl", "dash+xml", "video/")
 
     def interesting(request_url: str, content_type: str = "") -> bool:
@@ -605,57 +859,96 @@ def probe_with_browser(url: str) -> Optional[dict]:
             kind in content_type for kind in stream_types
         )
 
+    def capture(request_url: str) -> None:
+        if request_url in captured:
+            return
+        captured.append(request_url)
+        last_capture[0] = time.monotonic()
+        if urllib.parse.urlparse(request_url).path.lower().endswith((".m3u8", ".mpd")) or len(captured) >= 3:
+            found.set()
+
+    remaining(deadline, 1)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--autoplay-policy=no-user-gesture-required"])
-        context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 800})
-        page = context.new_page()
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=["--autoplay-policy=no-user-gesture-required", "--mute-audio", "--disable-gpu", "--no-first-run"],
+        )
+        try:
+            context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            set_stage("browser")
 
-        def on_request(request):
-            if request.resource_type == "media" or interesting(request.url):
-                captured.append(request.url)
+            def block(route):
+                request = route.request
+                if request.resource_type in ("image", "font", "stylesheet") or any(
+                    host in request.url for host in AD_HOSTS
+                ):
+                    route.abort()
+                else:
+                    route.continue_()
 
-        def on_response(response):
+            def on_request(request):
+                if request.resource_type == "media" or interesting(request.url):
+                    capture(request.url)
+
+            def on_response(response):
+                try:
+                    content_type = (response.headers or {}).get("content-type", "").lower()
+                except Exception:
+                    content_type = ""
+                if interesting(response.url, content_type):
+                    capture(response.url)
+
+            page.route("**/*", block)
+            page.on("request", on_request)
+            page.on("response", on_response)
             try:
-                content_type = (response.headers or {}).get("content-type", "").lower()
-            except Exception:
-                content_type = ""
-            if interesting(response.url, content_type) and response.url not in captured:
-                captured.append(response.url)
+                page.goto(url, wait_until="domcontentloaded", timeout=remaining(deadline, 20) * 1000)
+            except PlaywrightTimeout:
+                pass  # Slow pages often have their player ready long before the last script loads...
+            except PlaywrightError as error:
+                raise ExtractionError(f"Could not open the page: {str(error).splitlines()[0][:200]}")
 
-        page.on("request", on_request)
-        page.on("response", on_response)
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-
-        play = """() => {
-            document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(() => {}); });
-            const selectors = ['[class*="play" i]', '[aria-label*="play" i]', '[title*="play" i]', 'button[class*="start" i]', '.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', 'video'];
-            for (const selector of selectors) {
-                for (const element of document.querySelectorAll(selector)) {
-                    const box = element.getBoundingClientRect();
-                    if (box.width > 20 && box.height > 20) { element.click(); return true; }
+            play = """() => {
+                document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(() => {}); });
+                const selectors = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', 'button[aria-label*="play" i]', '[class*="play" i]', '[aria-label*="play" i]', '[title*="play" i]', 'button[class*="start" i]', 'video'];
+                for (const selector of selectors) {
+                    for (const element of document.querySelectorAll(selector)) {
+                        const box = element.getBoundingClientRect();
+                        if (box.width > 20 && box.height > 20) { element.click(); return true; }
+                    }
                 }
-            }
-            return false;
-        }"""
-        for _ in range(10):
+                return false;
+            }"""
+            give_up = min(deadline - 3, time.monotonic() + 20)
+            next_click = 0.0
+            while time.monotonic() < give_up and not CANCELLED.is_set():
+                if found.is_set():
+                    page.wait_for_timeout(300)
+                    break
+                if captured and time.monotonic() - last_capture[0] > 1.5:
+                    break
+                if time.monotonic() >= next_click and not captured:
+                    try:
+                        page.evaluate(play)
+                    except Exception:
+                        pass
+                    next_click = time.monotonic() + 2
+                page.wait_for_timeout(250)
+
+            if CANCELLED.is_set() or not captured:
+                return None
+
+            title = page.title()
+            final_url = page.url
+            duration = None
             try:
-                page.evaluate(play)
+                duration = page.evaluate("() => { const v = document.querySelector('video'); return v && isFinite(v.duration) ? v.duration : null; }")
             except Exception:
                 pass
-            page.wait_for_timeout(2000)
-            if any(urllib.parse.urlparse(item).path.lower().endswith((".m3u8", ".mpd")) for item in captured) or len(captured) >= 3:
-                page.wait_for_timeout(1500)
-                break
-
-        title = page.title()
-        final_url = page.url
-        duration = None
-        try:
-            duration = page.evaluate("() => { const v = document.querySelector('video'); return v && isFinite(v.duration) ? v.duration : null; }")
-        except Exception:
-            pass
-        cookies = "; ".join(f"{c['name']}={c['value']}" for c in context.cookies())
-        browser.close()
+            cookies = "; ".join(f"{c['name']}={c['value']}" for c in context.cookies())
+        finally:
+            browser.close()
 
     # Byte-range requests for the same file show up many times; keep each file once...
     streams = unique(re.sub(r"([?&])(range|bytestart|byteend)=[^&]*&?", r"\1", item).rstrip("?&") for item in captured)
@@ -686,8 +979,9 @@ def probe_with_browser(url: str) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def download_with_ytdlp(target: str, fmt: dict, out_dir: str, basename: str) -> None:
+def download_with_ytdlp(target: str, fmt: dict, out_dir: str, basename: str, info_json: Optional[str] = None) -> None:
     template = os.path.join(out_dir, basename + ".%(ext)s")
+    fragmented = fmt.get("protocol") in ("m3u8", "dash")
     args = [
         YTDLP,
         "--no-playlist",
@@ -696,7 +990,8 @@ def download_with_ytdlp(target: str, fmt: dict, out_dir: str, basename: str) -> 
         "--quiet",
         "--progress",
         "--no-check-certificate",
-        "--concurrent-fragments", str(CONNECTIONS),
+        "--concurrent-fragments", str(max(CONNECTIONS, 16) if fragmented else CONNECTIONS),
+        "--http-chunk-size", "10M",
         "--retries", "10",
         "--fragment-retries", "10",
         "--format", fmt.get("ytdlp_selector") or "bv*+ba/b",
@@ -705,14 +1000,17 @@ def download_with_ytdlp(target: str, fmt: dict, out_dir: str, basename: str) -> 
         "--print", "after_move:VD_FILE %(filepath)s",
         "--output", template,
     ]
+    if ARIA2C:
+        args += ["--downloader", "http,https:aria2c", "--downloader-args", f"aria2c:-x {min(CONNECTIONS, 16)} -s {min(CONNECTIONS, 16)} -k 1M"]
     if COOKIES:
         args += ["--cookies", COOKIES]
     for name, value in (fmt.get("headers") or {}).items():
         if name.lower() in ("referer", "origin", "cookie", "authorization"):
             args += ["--add-header", f"{name}:{value}"]
+    args += ["--load-info-json", info_json] if info_json else [target]
 
     try:
-        process = subprocess.Popen(args + [target], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     except FileNotFoundError:
         raise ExtractionError("yt-dlp is not installed on the server.")
 
@@ -766,8 +1064,9 @@ def report_progress(line: str, parts: Dict[str, Tuple[int, Optional[int]]], expe
 
 
 def emit(event: dict) -> None:
-    sys.stdout.write(json.dumps(event) + "\n")
-    sys.stdout.flush()
+    with EMIT_LOCK:
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
 
 
 def ensure_public(url: str) -> None:
@@ -777,22 +1076,25 @@ def ensure_public(url: str) -> None:
     if ALLOW_PRIVATE:
         return
 
-    try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, None)}
-    except socket.gaierror:
-        raise ExtractionError(f"Could not resolve {parsed.hostname}.")
-
-    for address in addresses:
+    for address in resolve(parsed.hostname):
         ip = ipaddress.ip_address(address.split("%")[0])
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             raise ExtractionError("Links to private or local network addresses are not allowed.")
 
 
-def fetch_text(url: str, headers: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+@functools.lru_cache(maxsize=256)
+def resolve(hostname: str) -> frozenset:
+    try:
+        return frozenset(info[4][0] for info in socket.getaddrinfo(hostname, None))
+    except socket.gaierror:
+        raise ExtractionError(f"Could not resolve {hostname}.")
+
+
+def fetch_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = HTTP_TIMEOUT) -> Tuple[str, str]:
     ensure_public(url)
     request = urllib.request.Request(url, headers=headers or {"User-Agent": USER_AGENT, "Accept-Language": "en"})
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(8 * 1024 * 1024)
             charset = response.headers.get_content_charset() or "utf-8"
             return body.decode(charset, errors="replace"), response.geturl()
